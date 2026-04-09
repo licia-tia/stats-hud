@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 import json
+import socket
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence
 
 
-MARKER = b"Sensors@SensorsReader"
-DEFAULT_DB = Path.home() / "Library/Application Support/Stats/lldb"
+DEFAULT_SOCKET = Path.home() / "Library/Application Support/Stats/stats.sock"
 
 
 @dataclass
@@ -50,13 +50,12 @@ class Sensor:
     def short_label(self) -> str:
         labels = {
             "Average CPU": "CPU",
+            "Average System Total": "SYS",
             "Hottest CPU": "Hot",
             "Average GPU": "GPU",
-            "Hottest GPU": "GPU Hot",
             "CPU Power": "CPU",
             "GPU Power": "GPU",
             "RAM Power": "RAM",
-            "Average System Total": "SYS",
         }
         return labels.get(self.name, self.name)
 
@@ -67,91 +66,80 @@ class Sensor:
         return data
 
 
-class SensorCacheError(RuntimeError):
+class SensorSourceError(RuntimeError):
     pass
 
 
-def _extract_json_blob(data: bytes, start: int) -> Optional[bytes]:
-    open_brace = data.find(b"{", start)
-    if open_brace == -1:
-        return None
+def _sensor_items(payload: Dict[str, object]) -> List[object]:
+    sensors = payload.get("sensors")
+    if isinstance(sensors, list):
+        return sensors
 
-    depth = 0
-    in_string = False
-    escape = False
+    modules = payload.get("modules")
+    if not isinstance(modules, dict):
+        return []
 
-    for i in range(open_brace, len(data)):
-        ch = data[i]
-        if in_string:
-            if escape:
-                escape = False
-            elif ch == 0x5C:
-                escape = True
-            elif ch == 0x22:
-                in_string = False
-            continue
+    sensors_module = modules.get("Sensors")
+    if not isinstance(sensors_module, dict):
+        return []
 
-        if ch == 0x22:
-            in_string = True
-        elif ch == 0x7B:
-            depth += 1
-        elif ch == 0x7D:
-            depth -= 1
-            if depth == 0:
-                return data[open_brace : i + 1]
+    reader = sensors_module.get("SensorsReader")
+    if not isinstance(reader, dict):
+        return []
 
-    return None
+    sensors = reader.get("sensors")
+    if isinstance(sensors, list):
+        return sensors
+
+    return []
 
 
-def _iter_payloads(db_path: Path) -> Iterator[Tuple[float, int, Dict[str, object]]]:
-    if not db_path.exists():
-        return
+def read_payload(socket_path: Path = DEFAULT_SOCKET, timeout: float = 10.0) -> Dict[str, object]:
+    path = socket_path.expanduser()
+    if not path.exists():
+        raise SensorSourceError(f"Stats socket not found at {path}")
 
-    files = sorted(
-        [p for p in db_path.iterdir() if p.is_file() and p.suffix in {".log", ".ldb"}],
-        key=lambda p: (p.stat().st_mtime, p.name),
-    )
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    client.settimeout(timeout)
 
-    for file in files:
-        raw = file.read_bytes()
-        offset = 0
-        while True:
-            idx = raw.find(MARKER, offset)
-            if idx == -1:
+    try:
+        client.connect(str(path))
+
+        payload = b""
+        while b"\n" not in payload:
+            chunk = client.recv(65536)
+            if not chunk:
                 break
+            payload += chunk
+    except (OSError, TimeoutError) as exc:
+        raise SensorSourceError(f"Failed to read Stats socket at {path}: {exc}") from exc
+    finally:
+        client.close()
 
-            blob = _extract_json_blob(raw, idx + len(MARKER))
-            if blob is not None:
-                try:
-                    yield (file.stat().st_mtime, idx, json.loads(blob.decode("utf-8")))
-                except (UnicodeDecodeError, json.JSONDecodeError):
-                    pass
-            offset = idx + len(MARKER)
+    if not payload:
+        raise SensorSourceError(f"Stats socket at {path} returned no data")
 
-
-def read_payload(db_path: Path = DEFAULT_DB) -> Dict[str, object]:
-    latest: Optional[Tuple[float, int, Dict[str, object]]] = None
-
-    for item in _iter_payloads(db_path):
-        if latest is None or (item[0], item[1]) > (latest[0], latest[1]):
-            latest = item
-
-    if latest is None:
-        raise SensorCacheError(f"No Sensors@SensorsReader payload found in {db_path}")
-
-    return latest[2]
+    frame = payload.split(b"\n", 1)[0]
+    try:
+        return json.loads(frame.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise SensorSourceError(f"Invalid JSON frame from Stats socket at {path}: {exc}") from exc
 
 
-def read_sensors(db_path: Path = DEFAULT_DB) -> List[Sensor]:
-    payload = read_payload(db_path)
+def sensors_from_payload(payload: Dict[str, object]) -> List[Sensor]:
     sensors: List[Sensor] = []
-    for item in payload.get("sensors", []):
+    for item in _sensor_items(payload):
         if not isinstance(item, dict):
             continue
         inner = item.get("payload")
         if isinstance(inner, dict):
             sensors.append(Sensor.from_payload(inner))
     return sensors
+
+
+def read_sensors(socket_path: Path = DEFAULT_SOCKET, timeout: float = 10.0) -> List[Sensor]:
+    payload = read_payload(socket_path, timeout=timeout)
+    return sensors_from_payload(payload)
 
 
 def sensor_index(sensors: Iterable[Sensor]) -> Dict[str, Sensor]:
@@ -170,17 +158,10 @@ def pick_sensors(sensors: Sequence[Sensor], keys: Optional[Sequence[str]]) -> Li
     return [index[key] for key in keys if key in index]
 
 
-def default_summary_sensors(sensors: Sequence[Sensor]) -> List[Sensor]:
+def default_line_sensors(sensors: Sequence[Sensor]) -> List[Sensor]:
     preferred = [
         "Average CPU",
-        "Hottest CPU",
-        "Average GPU",
-        "Hottest GPU",
-        "CPU Power",
-        "GPU Power",
-        "RAM Power",
         "Average System Total",
-        "Total System Consumption",
     ]
     index = sensor_index(sensors)
     result = [index[key] for key in preferred if key in index]
@@ -188,17 +169,4 @@ def default_summary_sensors(sensors: Sequence[Sensor]) -> List[Sensor]:
     if result:
         return result
 
-    return [sensor for sensor in sensors if sensor.group != "Unknown"][:12]
-
-
-def grouped_sensors(sensors: Sequence[Sensor], include_unknown: bool) -> Dict[str, List[Sensor]]:
-    groups: Dict[str, List[Sensor]] = {}
-    for sensor in sensors:
-        if not include_unknown and sensor.group == "Unknown":
-            continue
-        groups.setdefault(sensor.group, []).append(sensor)
-
-    for group in groups:
-        groups[group].sort(key=lambda sensor: (sensor.sensor_type, sensor.name.lower()))
-
-    return dict(sorted(groups.items(), key=lambda item: item[0].lower()))
+    return [sensor for sensor in sensors if sensor.group != "Unknown"][:8]

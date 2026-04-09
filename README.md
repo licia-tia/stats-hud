@@ -2,34 +2,105 @@
 
 `stats-hud` is a small terminal companion for [Stats.app](https://github.com/exelban/stats).
 
-It reads the latest sensor snapshot that Stats.app already writes to its local cache and turns it into:
+It reads the local Unix socket export from Stats.app and turns it into:
 
 - a compact one-line HUD for Codex CLI and Claude-style terminal assistants
 - a JSON output for automation
 - a refreshable terminal monitor for temperature, power, voltage, current, and fan data
 
-It does not patch or inject into Stats.app. Stats.app keeps collecting the sensor data. `stats-hud` only reads the exported cache.
+It does not patch or inject into Stats.app. Stats.app keeps collecting the sensor data. `stats-hud` only reads the exported socket stream.
 
-## What it supports
+## Useful data to keep
 
-- CPU / GPU average and hottest temperatures
-- CPU / GPU / RAM / system power
-- voltage, current, fan RPM, energy totals
-- one-line HUD mode for agent CLI surfaces
-- full terminal monitor mode with auto-refresh
-- raw JSON mode for scripts and integrations
+After scanning the current `stats.sock` payload, the data worth keeping for humans falls into these groups:
+
+- Thermal
+  - `Average CPU`
+  - `Hottest CPU`
+  - `Hottest GPU`
+  - `Airport`
+  - `NAND`
+  - `Battery 1`
+  - `Battery 2`
+- Power and electrical
+  - `Average System Total`
+  - `CPU Power`
+  - `GPU Power`
+  - `RAM Power`
+  - `Battery` power
+  - `DC In` power
+  - `DC In` voltage
+  - `DC In` current
+  - `12V rail`
+  - `Total System Consumption`
+- Battery state
+  - `powerSource`
+  - `isBatteryPowered`
+  - `isCharging`
+  - `isCharged`
+  - `level`
+  - `health`
+  - `cycles`
+  - `temperature`
+  - `voltage`
+- CPU state
+  - load averages: `load1`, `load5`, `load15`
+  - `totalUsage`
+  - `userLoad`
+  - `systemLoad`
+  - `usageECores`
+  - `usagePCores`
+  - `usagePerCore`
+  - CPU frequency: `value`, `eCore`, `pCore`
+- RAM state
+  - `used`
+  - `free`
+  - `active`
+  - `wired`
+  - `compressed`
+  - memory pressure
+  - swap `used`, `free`, `total`
+- Network state
+  - connectivity `status`
+  - `latency`
+  - `jitter`
+  - bandwidth `download`, `upload`
+  - transfer totals `download`, `upload`
+  - local / remote address
+- Disk state
+  - disk `size`
+  - disk `free`
+  - SSD `temperature`
+  - SSD `life`
+  - `totalRead`
+  - `totalWritten`
+- GPU state
+  - `model`
+  - `cores`
+  - `utilization`
+  - `renderUtilization`
+  - `tilerUtilization`
+
+Data that exists in the socket but is not useful as a primary display by default:
+
+- giant raw payload dumps
+- hundreds of `Unknown` sensor rows
+- battery capacity / charging raw counters shown without unit context
+- duplicated low-level values that repeat the same state in multiple places
 
 ## Requirements
 
 - macOS
-- [Stats.app](https://github.com/exelban/stats) installed and running
+- the forked [Stats.app](https://github.com/licia-tia/stats) installed and running
 - Python 3.9+
 
 By default the tool reads:
 
-`~/Library/Application Support/Stats/lldb`
+`~/Library/Application Support/Stats/stats.sock`
 
-That is the LevelDB cache used by Stats.app for reader snapshots.
+That socket is exported by the forked Stats.app build:
+
+`https://github.com/licia-tia/stats`
 
 ## Install
 
@@ -46,18 +117,10 @@ pip install -e .
 ### Quick local run
 
 ```bash
-./bin/stats-hud summary
+./bin/stats-hud line
 ```
 
 ## Commands
-
-### Summary
-
-Good default for humans:
-
-```bash
-./bin/stats-hud summary
-```
 
 ### HUD line
 
@@ -72,18 +135,60 @@ Good for Codex CLI / Claude terminal overlays:
 Example output:
 
 ```text
-CPU 44.9 C | Hot 45.4 C | GPU 40.1 C | CPU 0.04 W | SYS 5.15 W
+CPU 44.9 C | SYS 5.15 W
 ```
 
 ### Terminal monitor
 
-Refreshable full-screen style output:
+Refreshable `prompt_toolkit` fullscreen dashboard with htop-style core usage at the top and curated sensor panels below:
 
 ```bash
 ./bin/stats-hud tui
 ./bin/stats-hud tui --interval 1
 ./bin/stats-hud tui --unknown
+./bin/stats-hud --config ~/.config/stats-hud/config.json tui
 ```
+
+### TUI config
+
+`tui` panel selection is controlled by a JSON config file.
+
+Default config path:
+
+`~/.config/stats-hud/config.json`
+
+Example:
+
+```json
+{
+  "tui": {
+    "panels": [
+      "cores",
+      "overview",
+      "power",
+      "battery",
+      "cpu",
+      "ram",
+      "network"
+    ]
+  }
+}
+```
+
+Available panel ids:
+
+- `cores`
+- `overview`
+- `power`
+- `thermals`
+- `electrical`
+- `unknown`
+- `battery`
+- `cpu`
+- `ram`
+- `network`
+- `disk`
+- `gpu`
 
 ### JSON
 
@@ -91,7 +196,7 @@ For scripts or custom UIs:
 
 ```bash
 ./bin/stats-hud json
-./bin/stats-hud json --keys "Average CPU" "CPU Power"
+./bin/stats-hud json --keys "Average CPU" "Average System Total"
 ```
 
 ## Claude / Codex integration
@@ -105,16 +210,41 @@ For terminal HUD usage, the most practical mode is:
 Or a more targeted line:
 
 ```bash
-./bin/stats-hud line --keys "Average CPU" "Average GPU" "CPU Power" "Average System Total" --watch
+./bin/stats-hud line --keys "Average CPU" "Average System Total" --watch
 ```
 
 This keeps the output compact and stable enough to embed in a CLI status area.
 
+## Socket structure
+
+The current socket frame is shaped like this:
+
+- top-level keys: `modules`, `ts`
+- modules currently present:
+  - `Battery`
+  - `CPU`
+  - `Disk`
+  - `GPU`
+  - `Network`
+  - `RAM`
+  - `Sensors`
+
+Important note:
+
+- `Battery UsageReader` contains a mix of power state, capacity counters, and voltage fields.
+- Large numbers there are not necessarily watts.
+- For actual live power, prefer the `Sensors` power entries such as `Battery`, `DC In`, and `Average System Total`.
+
 ## Notes
 
-- Stats.app must be running, otherwise the cache may be stale or missing.
+- The required Stats build is the fork at `https://github.com/licia-tia/stats`.
+- That forked Stats.app must be running, with local Unix socket export enabled.
 - The exact available sensor names depend on your Mac model and Stats.app sensor mappings.
-- Unknown sensors are hidden by default in the full monitor view.
+- `tui` now renders panels selected by config, using the current socket payload and the panel ids listed above.
+- `cores` uses `usagePerCore` and labels the top block as `E` cores first, then `P` cores.
+- `--unknown` temporarily adds the `unknown` panel and unknown-sensor count even if your config does not include it.
+- If you still have an older config with process panel ids, update it to the current panel list above.
+- The most useful default HUD remains `Average CPU` plus `Average System Total`.
 
 ## Why this exists
 
@@ -127,7 +257,7 @@ Stats.app has excellent sensor collection on macOS, but most agent CLIs and term
 If `pip install -e .` installs the package but your shell cannot find the `stats-hud` command, use the repository wrapper:
 
 ```bash
-./bin/stats-hud summary
+./bin/stats-hud line
 ```
 
 That wrapper injects `src/` into `PYTHONPATH` and works without shell PATH changes.

@@ -10,6 +10,9 @@ setup(
     author="licia",
     license="MIT",
     python_requires=">=3.9",
+    install_requires=[
+        "prompt_toolkit>=3.0.52",
+    ],
     package_dir={"": "src"},
     packages=find_packages(where="src"),
     entry_points={
