@@ -11,10 +11,6 @@ DEFAULT_CONFIG_PATH = Path.home() / ".config" / "stats-hud" / "config.json"
 DEFAULT_TUI_PANELS = [
     "cores",
     "overview",
-    "power",
-    "thermals",
-    "electrical",
-    "battery",
     "cpu",
     "ram",
     "network",

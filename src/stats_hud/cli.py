@@ -43,6 +43,7 @@ ANSI_ORANGE = "\x1b[38;5;208m"
 ANSI_GREEN = "\x1b[38;5;114m"
 ANSI_YELLOW = "\x1b[38;5;220m"
 ANSI_WHITE = "\x1b[38;5;255m"
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
 
 def _ansi(style: str, text: str) -> str:
@@ -160,18 +161,93 @@ def _format_label_value(label: str, value: str, width: int) -> str:
     return _fit(f"{label}: {value}", width)
 
 
-def _panel_block(title: str, rows: Sequence[str], width: int, color: str = ANSI_WHITE) -> List[str]:
-    body = list(rows) if rows else ["n/a"]
-    result = [_ansi(ANSI_BOLD + color, _fit(title, width))]
-    result.extend(_fit(row, width) for row in body)
+def _visible_len(text: str) -> int:
+    return len(ANSI_RE.sub("", text))
+
+
+def _truncate_ansi(text: str, width: int) -> str:
+    if width <= 0:
+        return ""
+
+    plain_length = _visible_len(text)
+    if plain_length <= width:
+        return text
+
+    limit = width if width == 1 else width - 1
+    visible = 0
+    index = 0
+    parts: List[str] = []
+
+    while index < len(text) and visible < limit:
+        match = ANSI_RE.match(text, index)
+        if match:
+            parts.append(match.group(0))
+            index = match.end()
+            continue
+
+        parts.append(text[index])
+        visible += 1
+        index += 1
+
+    if width == 1:
+        result = "…"
+    else:
+        result = "".join(parts) + "…"
+
+    if "\x1b[" in text and not result.endswith(ANSI_RESET):
+        result += ANSI_RESET
+
     return result
+
+
+def _fit_ansi(text: str, width: int, align: str = "left") -> str:
+    if width <= 0:
+        return ""
+
+    visible = _visible_len(text)
+    if visible > width:
+        return _truncate_ansi(text, width)
+
+    padding = width - visible
+    if align == "right":
+        return (" " * padding) + text
+    if align == "center":
+        left = padding // 2
+        right = padding - left
+        return (" " * left) + text + (" " * right)
+    return text + (" " * padding)
+
+
+def _panel_block(title: str, rows: Sequence[str], width: int, color: str = ANSI_WHITE) -> List[str]:
+    width = max(12, width)
+    inner_width = width - 2
+    body = list(rows) if rows else ["n/a"]
+
+    title_width = max(1, inner_width - 3)
+    title_text = title if len(title) <= title_width else _fit(title, title_width)
+    top_fill = max(0, inner_width - len(title_text) - 3)
+    top = (
+        _ansi(ANSI_DIM, "┌─ ")
+        + _ansi(ANSI_BOLD + color, title_text)
+        + _ansi(ANSI_DIM, " " + ("─" * top_fill) + "┐")
+    )
+    bottom = _ansi(ANSI_DIM, "└" + ("─" * inner_width) + "┘")
+    body = [
+        _ansi(ANSI_DIM, "│") + _fit_ansi(row, inner_width) + _ansi(ANSI_DIM, "│")
+        for row in body
+    ]
+    return [top, *body, bottom]
+
+
+def _grid_columns(width: int) -> int:
+    return 2 if width >= 76 else 1
 
 
 def _grid_text(blocks: Sequence[List[str]], width: int, gap: int = 3) -> str:
     if not blocks:
         return ""
 
-    columns = 2 if width >= 110 else 1
+    columns = _grid_columns(width)
     block_width = width if columns == 1 else max(28, (width - gap) // 2)
     lines: List[str] = []
 
@@ -385,7 +461,7 @@ def _update_series_history(sensors: Sequence[Sensor]) -> None:
     avg_cpu = _find_sensor(sensors, "Average CPU", sensor_type="Temperature")
     system_power = _find_first_sensor(
         sensors,
-        ["System Total", "Average System Total"],
+        ["Average System Total", "System Total"],
         sensor_type="Power",
     )
 
@@ -408,10 +484,9 @@ def _core_panel_lines(payload: Dict[str, object], sensors: Sequence[Sensor], wid
     e_count = _infer_efficiency_core_count(cpu_load, sensors, len(usage_per_core))
     e_entries = [(str(index), float(value)) for index, value in enumerate(usage_per_core[:e_count])]
     p_entries = [(str(index + e_count), float(value)) for index, value in enumerate(usage_per_core[e_count:])]
-    lines = [_ansi(ANSI_BOLD + ANSI_WHITE, _fit("Cores", width))]
-    lines.append(
+    lines = [
         _ansi(ANSI_BOLD + ANSI_CYAN, _fit("E-Cores", half)) + (" " * gap) + _ansi(ANSI_BOLD + ANSI_ORANGE, _fit("P-Cores", half))
-    )
+    ]
     e_lines = [_core_meter(label, value, half) for label, value in e_entries]
     p_lines = [_core_meter(label, value, half) for label, value in p_entries]
     rows = max(len(e_lines), len(p_lines))
@@ -469,7 +544,7 @@ def _overview_lines(payload: Dict[str, object], sensors: Sequence[Sensor], width
         _resource_meter("GPU", gpu_ratio, "{0:.0f}%".format(gpu_ratio * 100.0), left_width),
     ]
     meter_colors = [ANSI_GREEN, ANSI_YELLOW, ANSI_MAGENTA]
-    lines = [_ansi(ANSI_BOLD + ANSI_WHITE, _fit("Overview", width))]
+    lines: List[str] = []
     for idx, (left, right) in enumerate(zip(left_lines, right_lines)):
         lines.append(_ansi(meter_colors[idx], _fit(left, left_width)) + (" " * gap) + _ansi(ANSI_WHITE, _fit(right, right_width, "right")))
 
@@ -480,13 +555,15 @@ def _charts_lines(sensors: Sequence[Sensor], width: int, height: int) -> List[st
     _update_series_history(sensors)
     gap = 3
     panel_width = max(28, (width - gap) // 2)
-    plot_width = max(20, panel_width)
-    plot_height = max(6, min(12, height - 14))
+    inner_width = max(20, panel_width - 2)
+    plot_width = inner_width - 2
+    available_height = max(8, height)
+    plot_height = max(4, min(18, available_height - 4))
 
     avg_cpu = _find_sensor(sensors, "Average CPU", sensor_type="Temperature")
     system_power = _find_first_sensor(
         sensors,
-        ["System Total", "Average System Total"],
+        ["Average System Total", "System Total"],
         sensor_type="Power",
     )
 
@@ -498,13 +575,10 @@ def _charts_lines(sensors: Sequence[Sensor], width: int, height: int) -> List[st
 
     def plot_block(title: str, current: str, values: Sequence[float], color: str, unit: str) -> List[str]:
         chart_lines, _floor, _ceiling = _block_chart_lines(values, plot_width, plot_height)
-        result = [
-            _fit(f"{title} {current}", panel_width),
-            _fit(_stats_text(values, unit), panel_width),
-        ]
+        result = [_fit(_stats_text(values, unit), inner_width - 2)]
         for line in chart_lines:
-            result.append(_fit(line, plot_width))
-        return result
+            result.append(_fit(line, inner_width - 2))
+        return _panel_block(f"{title} {current}", result, panel_width, color)
 
     left_values = list(_SERIES_HISTORY["temp"])
     right_values = list(_SERIES_HISTORY["power"])
@@ -517,8 +591,23 @@ def _charts_lines(sensors: Sequence[Sensor], width: int, height: int) -> List[st
     for index in range(max(len(left), len(right))):
         l = left[index] if index < len(left) else " " * panel_width
         r = right[index] if index < len(right) else " " * panel_width
-        lines.append(_fit(l, panel_width) + (" " * gap) + _fit(r, panel_width))
+        lines.append(l + (" " * gap) + r)
     return lines
+
+
+def _combined_overview_sections(
+    payload: Dict[str, object],
+    sensors: Sequence[Sensor],
+    width: int,
+    height: int,
+) -> str:
+    top_rows = _core_panel_lines(payload, sensors, max(12, width - 2))
+    top_rows.append("")
+    top_rows.extend(_overview_lines(payload, sensors, max(12, width - 2)))
+    overview_block = _panel_block("Overview", top_rows, width, ANSI_WHITE)
+    available_chart_height = max(8, height - len(overview_block) - 1)
+    chart_block = _charts_lines(sensors, width, available_chart_height)
+    return "\n".join(overview_block + [""] + chart_block)
 
 
 def _root_disk(payload: Dict[str, object]) -> Optional[Dict[str, object]]:
@@ -536,6 +625,7 @@ def _root_disk(payload: Dict[str, object]) -> Optional[Dict[str, object]]:
 
 
 def _render_power_panel(sensors: Sequence[Sensor], width: int) -> List[str]:
+    row_width = max(1, width - 2)
     specs = [
         ("System", "Average System Total", "Power", None),
         ("CPU", "CPU Power", "Power", None),
@@ -547,11 +637,12 @@ def _render_power_panel(sensors: Sequence[Sensor], width: int) -> List[str]:
     rows = []
     for label, name, sensor_type, group in specs:
         sensor = _find_sensor(sensors, name, sensor_type=sensor_type, group=group)
-        rows.append(_format_label_value(label, sensor.formatted_value() if sensor else "n/a", width))
+        rows.append(_format_label_value(label, sensor.formatted_value() if sensor else "n/a", row_width))
     return _panel_block("Power", rows, width, ANSI_YELLOW)
 
 
 def _render_thermals_panel(sensors: Sequence[Sensor], width: int) -> List[str]:
+    row_width = max(1, width - 2)
     specs = [
         ("CPU Avg", "Average CPU"),
         ("CPU Hot", "Hottest CPU"),
@@ -564,11 +655,12 @@ def _render_thermals_panel(sensors: Sequence[Sensor], width: int) -> List[str]:
     rows = []
     for label, name in specs:
         sensor = _find_sensor(sensors, name, sensor_type="Temperature")
-        rows.append(_format_label_value(label, sensor.formatted_value() if sensor else "n/a", width))
+        rows.append(_format_label_value(label, sensor.formatted_value() if sensor else "n/a", row_width))
     return _panel_block("Thermals", rows, width, ANSI_ORANGE)
 
 
 def _render_electrical_panel(sensors: Sequence[Sensor], width: int) -> List[str]:
+    row_width = max(1, width - 2)
     specs = [
         ("DC In W", "DC In", "Power"),
         ("DC In V", "DC In", "Voltage"),
@@ -579,44 +671,47 @@ def _render_electrical_panel(sensors: Sequence[Sensor], width: int) -> List[str]
     rows = []
     for label, name, sensor_type in specs:
         sensor = _find_sensor(sensors, name, sensor_type=sensor_type)
-        rows.append(_format_label_value(label, sensor.formatted_value() if sensor else "n/a", width))
+        rows.append(_format_label_value(label, sensor.formatted_value() if sensor else "n/a", row_width))
     return _panel_block("Electrical", rows, width, ANSI_CYAN)
 
 
 def _render_unknown_panel(sensors: Sequence[Sensor], width: int) -> List[str]:
+    row_width = max(1, width - 2)
     unknown = [sensor for sensor in sensors if sensor.group == "Unknown"]
     temp_count = sum(1 for sensor in unknown if sensor.sensor_type == "Temperature")
     power_count = sum(1 for sensor in unknown if sensor.sensor_type == "Power")
     current_count = sum(1 for sensor in unknown if sensor.sensor_type == "Current")
     voltage_count = sum(1 for sensor in unknown if sensor.sensor_type == "Voltage")
     rows = [
-        _format_label_value("Total", str(len(unknown)), width),
-        _format_label_value("Temp", str(temp_count), width),
-        _format_label_value("Power", str(power_count), width),
-        _format_label_value("Current", str(current_count), width),
-        _format_label_value("Voltage", str(voltage_count), width),
+        _format_label_value("Total", str(len(unknown)), row_width),
+        _format_label_value("Temp", str(temp_count), row_width),
+        _format_label_value("Power", str(power_count), row_width),
+        _format_label_value("Current", str(current_count), row_width),
+        _format_label_value("Voltage", str(voltage_count), row_width),
     ]
     return _panel_block("Unknown", rows, width, ANSI_DIM)
 
 
 def _render_battery_panel(payload: Dict[str, object], width: int) -> List[str]:
+    row_width = max(1, width - 2)
     battery = _module_reader(payload, "Battery", "UsageReader")
     rows = [
-        _format_label_value("Source", str(battery.get("powerSource", "n/a")), width),
-        _format_label_value("Battery power", _format_bool(battery.get("isBatteryPowered"), "battery", "AC"), width),
-        _format_label_value("Charging", _format_bool(battery.get("isCharging")), width),
-        _format_label_value("Charged", _format_bool(battery.get("isCharged")), width),
-        _format_label_value("Level", _format_percent(battery.get("level"), 0), width),
-        _format_label_value("Health", _format_number(battery.get("health"), 0, "%"), width),
-        _format_label_value("Cycles", _format_number(battery.get("cycles"), 0), width),
-        _format_label_value("Temp", _format_number(battery.get("temperature"), 2, " C"), width),
-        _format_label_value("Voltage", _format_number(battery.get("voltage"), 3, " V"), width),
-        _format_label_value("Amperage", _format_number(battery.get("amperage"), 0, " mA"), width),
+        _format_label_value("Source", str(battery.get("powerSource", "n/a")), row_width),
+        _format_label_value("Battery power", _format_bool(battery.get("isBatteryPowered"), "battery", "AC"), row_width),
+        _format_label_value("Charging", _format_bool(battery.get("isCharging")), row_width),
+        _format_label_value("Charged", _format_bool(battery.get("isCharged")), row_width),
+        _format_label_value("Level", _format_percent(battery.get("level"), 0), row_width),
+        _format_label_value("Health", _format_number(battery.get("health"), 0, "%"), row_width),
+        _format_label_value("Cycles", _format_number(battery.get("cycles"), 0), row_width),
+        _format_label_value("Temp", _format_number(battery.get("temperature"), 2, " C"), row_width),
+        _format_label_value("Voltage", _format_number(battery.get("voltage"), 3, " V"), row_width),
+        _format_label_value("Amperage", _format_number(battery.get("amperage"), 0, " mA"), row_width),
     ]
     return _panel_block("Battery", rows, width, ANSI_GREEN)
 
 
 def _render_cpu_panel(payload: Dict[str, object], width: int) -> List[str]:
+    row_width = max(1, width - 2)
     avg = _module_reader(payload, "CPU", "AverageLoadReader")
     load = _module_reader(payload, "CPU", "LoadReader")
     freq = _module_reader(payload, "CPU", "FrequencyReader")
@@ -628,39 +723,41 @@ def _render_cpu_panel(payload: Dict[str, object], width: int) -> List[str]:
                 _format_number(avg.get("load5"), 2),
                 _format_number(avg.get("load15"), 2),
             ),
-            width,
+            row_width,
         ),
-        _format_label_value("Usage", _format_percent(load.get("totalUsage")), width),
-        _format_label_value("User", _format_percent(load.get("userLoad")), width),
-        _format_label_value("System", _format_percent(load.get("systemLoad")), width),
-        _format_label_value("E-Cores", _format_percent(load.get("usageECores")), width),
-        _format_label_value("P-Cores", _format_percent(load.get("usagePCores")), width),
-        _format_label_value("Freq Avg", _format_number(freq.get("value"), 0, " MHz"), width),
-        _format_label_value("Freq E", _format_number(freq.get("eCore"), 0, " MHz"), width),
-        _format_label_value("Freq P", _format_number(freq.get("pCore"), 0, " MHz"), width),
+        _format_label_value("Usage", _format_percent(load.get("totalUsage")), row_width),
+        _format_label_value("User", _format_percent(load.get("userLoad")), row_width),
+        _format_label_value("System", _format_percent(load.get("systemLoad")), row_width),
+        _format_label_value("E-Cores", _format_percent(load.get("usageECores")), row_width),
+        _format_label_value("P-Cores", _format_percent(load.get("usagePCores")), row_width),
+        _format_label_value("Freq Avg", _format_number(freq.get("value"), 0, " MHz"), row_width),
+        _format_label_value("Freq E", _format_number(freq.get("eCore"), 0, " MHz"), row_width),
+        _format_label_value("Freq P", _format_number(freq.get("pCore"), 0, " MHz"), row_width),
     ]
     return _panel_block("CPU", rows, width, ANSI_CYAN)
 
 
 def _render_ram_panel(payload: Dict[str, object], width: int) -> List[str]:
+    row_width = max(1, width - 2)
     ram = _module_reader(payload, "RAM", "UsageReader")
     swap = ram.get("swap", {}) if isinstance(ram.get("swap"), dict) else {}
     pressure = ram.get("pressure", {}) if isinstance(ram.get("pressure"), dict) else {}
     rows = [
-        _format_label_value("Used", _format_usage_pair(ram.get("used"), ram.get("total")), width),
-        _format_label_value("Free", _format_bytes_short(ram.get("free")), width),
-        _format_label_value("Active", _format_bytes_short(ram.get("active")), width),
-        _format_label_value("Wired", _format_bytes_short(ram.get("wired")), width),
-        _format_label_value("Compressed", _format_bytes_short(ram.get("compressed")), width),
-        _format_label_value("Pressure", str(pressure.get("value", "n/a")), width),
-        _format_label_value("Swap", _format_usage_pair(swap.get("used"), swap.get("total")), width),
-        _format_label_value("Swapins", _format_number(ram.get("swapins"), 0), width),
-        _format_label_value("Swapouts", _format_number(ram.get("swapouts"), 0), width),
+        _format_label_value("Used", _format_usage_pair(ram.get("used"), ram.get("total")), row_width),
+        _format_label_value("Free", _format_bytes_short(ram.get("free")), row_width),
+        _format_label_value("Active", _format_bytes_short(ram.get("active")), row_width),
+        _format_label_value("Wired", _format_bytes_short(ram.get("wired")), row_width),
+        _format_label_value("Compressed", _format_bytes_short(ram.get("compressed")), row_width),
+        _format_label_value("Pressure", str(pressure.get("value", "n/a")), row_width),
+        _format_label_value("Swap", _format_usage_pair(swap.get("used"), swap.get("total")), row_width),
+        _format_label_value("Swapins", _format_number(ram.get("swapins"), 0), row_width),
+        _format_label_value("Swapouts", _format_number(ram.get("swapouts"), 0), row_width),
     ]
     return _panel_block("RAM", rows, width, ANSI_MAGENTA)
 
 
 def _render_network_panel(payload: Dict[str, object], width: int) -> List[str]:
+    row_width = max(1, width - 2)
     connectivity = _module_reader(payload, "Network", "ConnectivityReader")
     usage = _module_reader(payload, "Network", "UsageReader")
     bandwidth = usage.get("bandwidth", {}) if isinstance(usage.get("bandwidth"), dict) else {}
@@ -668,59 +765,62 @@ def _render_network_panel(payload: Dict[str, object], width: int) -> List[str]:
     laddr = usage.get("laddr", {}) if isinstance(usage.get("laddr"), dict) else {}
     raddr = usage.get("raddr", {}) if isinstance(usage.get("raddr"), dict) else {}
     rows = [
-        _format_label_value("Status", _format_bool(usage.get("status"), "online", "offline"), width),
-        _format_label_value("Latency", _format_number(connectivity.get("latency"), 1, " ms"), width),
-        _format_label_value("Jitter", _format_number(connectivity.get("jitter"), 1, " ms"), width),
-        _format_label_value("Down", f"{_format_bytes_short(bandwidth.get('download'))}/s", width),
-        _format_label_value("Up", f"{_format_bytes_short(bandwidth.get('upload'))}/s", width),
-        _format_label_value("Total Down", _format_bytes_short(total.get("download")), width),
-        _format_label_value("Total Up", _format_bytes_short(total.get("upload")), width),
-        _format_label_value("Local", str(laddr.get("v4", laddr.get("v6", "n/a"))), width),
-        _format_label_value("Remote", str(raddr.get("v4", "n/a")), width),
+        _format_label_value("Status", _format_bool(usage.get("status"), "online", "offline"), row_width),
+        _format_label_value("Latency", _format_number(connectivity.get("latency"), 1, " ms"), row_width),
+        _format_label_value("Jitter", _format_number(connectivity.get("jitter"), 1, " ms"), row_width),
+        _format_label_value("Down", f"{_format_bytes_short(bandwidth.get('download'))}/s", row_width),
+        _format_label_value("Up", f"{_format_bytes_short(bandwidth.get('upload'))}/s", row_width),
+        _format_label_value("Total Down", _format_bytes_short(total.get("download")), row_width),
+        _format_label_value("Total Up", _format_bytes_short(total.get("upload")), row_width),
+        _format_label_value("Local", str(laddr.get("v4", laddr.get("v6", "n/a"))), row_width),
+        _format_label_value("Remote", str(raddr.get("v4", "n/a")), row_width),
     ]
     return _panel_block("Network", rows, width, ANSI_GREEN)
 
 
 def _render_disk_panel(payload: Dict[str, object], width: int) -> List[str]:
+    row_width = max(1, width - 2)
     disk = _root_disk(payload) or {}
     smart = disk.get("smart", {}) if isinstance(disk.get("smart"), dict) else {}
     rows = [
-        _format_label_value("Model", str(disk.get("model", "n/a")), width),
-        _format_label_value("FS", str(disk.get("fileSystem", "n/a")), width),
-        _format_label_value("Used", _format_usage_pair((disk.get("size", 0) or 0) - (disk.get("free", 0) or 0), disk.get("size")), width),
-        _format_label_value("Free", _format_bytes_short(disk.get("free")), width),
-        _format_label_value("SSD Temp", _format_number(smart.get("temperature"), 0, " C"), width),
-        _format_label_value("SSD Life", _format_number(smart.get("life"), 0, "%"), width),
-        _format_label_value("Read Total", _format_bytes_short(smart.get("totalRead")), width),
-        _format_label_value("Write Total", _format_bytes_short(smart.get("totalWritten")), width),
+        _format_label_value("Model", str(disk.get("model", "n/a")), row_width),
+        _format_label_value("FS", str(disk.get("fileSystem", "n/a")), row_width),
+        _format_label_value("Used", _format_usage_pair((disk.get("size", 0) or 0) - (disk.get("free", 0) or 0), disk.get("size")), row_width),
+        _format_label_value("Free", _format_bytes_short(disk.get("free")), row_width),
+        _format_label_value("SSD Temp", _format_number(smart.get("temperature"), 0, " C"), row_width),
+        _format_label_value("SSD Life", _format_number(smart.get("life"), 0, "%"), row_width),
+        _format_label_value("Read Total", _format_bytes_short(smart.get("totalRead")), row_width),
+        _format_label_value("Write Total", _format_bytes_short(smart.get("totalWritten")), row_width),
     ]
     return _panel_block("Disk", rows, width, ANSI_YELLOW)
 
 
 def _render_gpu_panel(payload: Dict[str, object], sensors: Sequence[Sensor], width: int) -> List[str]:
+    row_width = max(1, width - 2)
     gpu = _gpu_info(payload) or {}
     hottest_gpu = _find_sensor(sensors, "Hottest GPU", sensor_type="Temperature")
     gpu_power = _find_sensor(sensors, "GPU Power", sensor_type="Power")
     rows = [
-        _format_label_value("Model", str(gpu.get("model", "n/a")), width),
-        _format_label_value("Cores", _format_number(gpu.get("cores"), 0), width),
-        _format_label_value("Util", _format_percent(gpu.get("utilization")), width),
-        _format_label_value("Render", _format_percent(gpu.get("renderUtilization")), width),
-        _format_label_value("Tiler", _format_percent(gpu.get("tilerUtilization")), width),
-        _format_label_value("Temp", hottest_gpu.formatted_value() if hottest_gpu else "n/a", width),
-        _format_label_value("Power", gpu_power.formatted_value() if gpu_power else "n/a", width),
+        _format_label_value("Model", str(gpu.get("model", "n/a")), row_width),
+        _format_label_value("Cores", _format_number(gpu.get("cores"), 0), row_width),
+        _format_label_value("Util", _format_percent(gpu.get("utilization")), row_width),
+        _format_label_value("Render", _format_percent(gpu.get("renderUtilization")), row_width),
+        _format_label_value("Tiler", _format_percent(gpu.get("tilerUtilization")), row_width),
+        _format_label_value("Temp", hottest_gpu.formatted_value() if hottest_gpu else "n/a", row_width),
+        _format_label_value("Power", gpu_power.formatted_value() if gpu_power else "n/a", row_width),
     ]
     return _panel_block("GPU", rows, width, ANSI_MAGENTA)
 
 
 def _render_panel(panel_id: str, payload: Dict[str, object], sensors: Sequence[Sensor], width: int, height: int) -> List[str]:
     if panel_id == "cores":
-        return _core_panel_lines(payload, sensors, width)
+        return _panel_block("Cores", _core_panel_lines(payload, sensors, width - 2), width, ANSI_WHITE)
     if panel_id == "overview":
-        rows = _overview_lines(payload, sensors, width)
+        inner_width = width - 2
+        rows = _overview_lines(payload, sensors, inner_width)
         rows.append("")
-        rows.extend(_charts_lines(sensors, width, height))
-        return rows
+        rows.extend(_charts_lines(sensors, inner_width, height))
+        return _panel_block("Overview", rows, width, ANSI_WHITE)
     if panel_id == "power":
         return _render_power_panel(sensors, width)
     if panel_id == "thermals":
@@ -755,18 +855,19 @@ def _tui_text(args: argparse.Namespace, config: AppConfig) -> str:
     payload, sensors = _snapshot(args)
     width, height = _terminal_size()
     full_width_panels = {"cores", "overview"}
+    grid_columns = _grid_columns(width)
     sections: List[str] = []
     grid_blocks: List[List[str]] = []
+    panel_ids = _tui_panel_ids(args, config)
 
-    for panel_id in _tui_panel_ids(args, config):
+    if "overview" in panel_ids or "cores" in panel_ids:
+        sections.append(_combined_overview_sections(payload, sensors, width, height))
+
+    for panel_id in panel_ids:
         if panel_id in full_width_panels:
-            if grid_blocks:
-                sections.append(_grid_text(grid_blocks, width))
-                grid_blocks = []
-            sections.append("\n".join(_render_panel(panel_id, payload, sensors, width, height)))
             continue
 
-        block_width = width if width < 110 else max(28, (width - 3) // 2)
+        block_width = width if grid_columns == 1 else max(28, (width - 3) // 2)
         grid_blocks.append(_render_panel(panel_id, payload, sensors, block_width, height))
 
     if grid_blocks:
