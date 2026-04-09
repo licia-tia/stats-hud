@@ -461,7 +461,7 @@ def _update_series_history(sensors: Sequence[Sensor]) -> None:
     avg_cpu = _find_sensor(sensors, "Average CPU", sensor_type="Temperature")
     system_power = _find_first_sensor(
         sensors,
-        ["Average System Total", "System Total"],
+        ["System Total", "Average System Total"],
         sensor_type="Power",
     )
 
@@ -520,7 +520,11 @@ def _overview_lines(payload: Dict[str, object], sensors: Sequence[Sensor], width
 
     avg_cpu_sensor = _find_sensor(sensors, "Average CPU", sensor_type="Temperature")
     hottest_gpu_sensor = _find_sensor(sensors, "Hottest GPU", sensor_type="Temperature")
-    avg_system_sensor = _find_sensor(sensors, "Average System Total", sensor_type="Power")
+    avg_system_sensor = _find_first_sensor(
+        sensors,
+        ["System Total", "Average System Total"],
+        sensor_type="Power",
+    )
 
     right_lines = [
         "Load {0:.1f} {1:.1f} {2:.1f}".format(
@@ -563,7 +567,7 @@ def _charts_lines(sensors: Sequence[Sensor], width: int, height: int) -> List[st
     avg_cpu = _find_sensor(sensors, "Average CPU", sensor_type="Temperature")
     system_power = _find_first_sensor(
         sensors,
-        ["Average System Total", "System Total"],
+        ["System Total", "Average System Total"],
         sensor_type="Power",
     )
 
@@ -627,7 +631,7 @@ def _root_disk(payload: Dict[str, object]) -> Optional[Dict[str, object]]:
 def _render_power_panel(sensors: Sequence[Sensor], width: int) -> List[str]:
     row_width = max(1, width - 2)
     specs = [
-        ("System", "Average System Total", "Power", None),
+        ("System", "System Total", "Power", None),
         ("CPU", "CPU Power", "Power", None),
         ("GPU", "GPU Power", "Power", None),
         ("RAM", "RAM Power", "Power", None),
